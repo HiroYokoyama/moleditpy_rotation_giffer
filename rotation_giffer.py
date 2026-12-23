@@ -33,11 +33,14 @@ except ImportError:
 
 # --- Plugin Metadata ---
 PLUGIN_NAME = "Rotation Giffer"
-PLUGIN_VERSION = "2.0.1"
+PLUGIN_VERSION = "2.0.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = "Creates a rotating GIF around global or view axes by orbiting the camera."
 PLUGIN_CATEGORY = "Export"
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
+
+# A GIF counts in 1/100 s, and viewers commonly slow down frames shorter than 2/100 s.
+MAX_FPS = 50
 
 
 def initialize(context):
@@ -64,6 +67,31 @@ def show_giffer_dialog(context):
     dialog.show()
 
 
+def frame_duration_ms(fps):
+    """Frame duration nearest to the speed in whole 1/100 s, the unit of a GIF."""
+    return max(2, round(100 / fps)) * 10
+
+
+def read_anti_aliasing(plotter):
+    """Anti-aliasing state of the view, for restore_anti_aliasing()."""
+    renderer = plotter.renderer
+    # PyVista has no public question for an active SSAA pass.
+    passes = getattr(renderer, "_render_passes", None)
+    return {
+        "samples": plotter.render_window.GetMultiSamples(),
+        "ssaa": getattr(passes, "_ssaa_pass", None) is not None,
+        "fxaa": bool(renderer.GetUseFXAA()),
+    }
+
+
+def restore_anti_aliasing(plotter, state):
+    """Put back what enable_anti_aliasing('ssaa') changed."""
+    if not state["ssaa"]:
+        plotter.disable_anti_aliasing()
+        plotter.renderer.SetUseFXAA(state["fxaa"])
+    plotter.render_window.SetMultiSamples(state["samples"])
+
+
 class GifferDialog(QDialog):
     """
     Dialog window for specifying GIF generation settings and executing the generation.
@@ -72,6 +100,8 @@ class GifferDialog(QDialog):
         super().__init__(parent)
         self.context = context
         self.setWindowTitle("Rotation Giffer")
+        self._running = False
+        self._cancelled = False
         self.setup_ui()
 
     def setup_ui(self):
@@ -113,9 +143,12 @@ class GifferDialog(QDialog):
 
         # Speed Control (FPS)
         self.fps_spin = QSpinBox()
-        self.fps_spin.setRange(1, 60)
+        self.fps_spin.setRange(1, MAX_FPS)
         self.fps_spin.setValue(5)
         self.fps_spin.setSuffix(" FPS")
+        self.fps_spin.setToolTip(
+            "A GIF counts in 1/100 s, so the speed is rounded to the nearest one possible."
+        )
         form.addRow("Speed:", self.fps_spin)
 
         # Transparent Background Checkbox
@@ -151,11 +184,45 @@ class GifferDialog(QDialog):
         btn_layout.addWidget(self.btn_cancel)
         layout.addLayout(btn_layout)
 
+    def reject(self):
+        """Cancel or close: during a run, stop it first and close afterwards."""
+        if self._running:
+            self._cancelled = True
+            return
+        super().reject()
+
+    def _set_running(self, running):
+        """Lock every control except Cancel while the GIF is made."""
+        self._running = running
+        for widget in (
+            self.axis_combo,
+            self.inverse_check,
+            self.angle_spin,
+            self.frames_spin,
+            self.fps_spin,
+            self.btn_generate,
+        ):
+            widget.setEnabled(not running)
+        for widget in (self.transparency_check, self.hq_check):
+            widget.setEnabled(HAS_PIL and not running)
+
+    def _confirm_overwrite(self, path):
+        """Ask before replacing a file that the save dialog did not ask about."""
+        answer = QMessageBox.question(
+            self,
+            "Rotation Giffer",
+            f"{os.path.basename(path)} already exists.\nDo you want to replace it?",
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def generate_gif(self):
         """
         Gathers settings, performs the orbital camera math frame-by-frame,
         captures screenshots, saves the GIF file, and restores the original camera.
         """
+        if self._running:
+            return
+
         # Validate that a molecule is present
         if not self.context.current_molecule:
             QMessageBox.warning(self, "Warning", "No molecule loaded.")
@@ -203,6 +270,11 @@ class GifferDialog(QDialog):
         )
         if not save_path:
             return
+        # Not every save dialog adds the extension, and Pillow needs it
+        if not save_path.lower().endswith(".gif"):
+            save_path += ".gif"
+            if os.path.exists(save_path) and not self._confirm_overwrite(save_path):
+                return
 
         # Retrieve remaining user inputs
         total_angle = self.angle_spin.value()
@@ -215,7 +287,7 @@ class GifferDialog(QDialog):
         use_inverse = self.inverse_check.isChecked()
 
         # Calculate duration per frame in milliseconds
-        frame_duration = int(1000 / fps)
+        frame_duration = frame_duration_ms(fps)
 
         # Direct access to the PyVista plotter
         plotter = self.context.plotter
@@ -229,11 +301,15 @@ class GifferDialog(QDialog):
         initial_pos_coord = plotter.camera.position   # Just the (X, Y, Z) for the math
         initial_cam_up = plotter.camera.up
 
+        aa_state = None
+        self._cancelled = False
+        self._set_running(True)
         try:
             self.context.show_status_message("Generating GIF... Please wait.", 10000)
 
             if use_hq:
                 try:
+                    aa_state = read_anti_aliasing(plotter)
                     plotter.enable_anti_aliasing('ssaa')
                 except Exception as aa_err:  # pylint: disable=broad-exception-caught
                     logger.warning("Failed to enable anti-aliasing: %s", aa_err)
@@ -269,6 +345,12 @@ class GifferDialog(QDialog):
                 self._orbit_camera(
                     plotter, axis_idx, step, i + 1, initial_pos_coord, initial_cam_up
                 )
+                if self._cancelled:
+                    break
+
+            if self._cancelled:
+                self.context.show_status_message("GIF generation cancelled.", 5000)
+                return
 
             images[0].save(
                 save_path,
@@ -287,12 +369,12 @@ class GifferDialog(QDialog):
             logger.exception("Failed to generate GIF")
             QMessageBox.critical(self, "Error", f"Failed to generate GIF:\n{e}")
         finally:
-            if use_hq:
+            if aa_state is not None:
                 try:
                     if getattr(plotter, 'render_window', None) is not None:
-                        plotter.disable_anti_aliasing()
+                        restore_anti_aliasing(plotter, aa_state)
                 except Exception as aa_err:  # pylint: disable=broad-exception-caught
-                    logger.warning("Failed to disable anti-aliasing: %s", aa_err)
+                    logger.warning("Failed to restore anti-aliasing: %s", aa_err)
 
             # Restore the camera state cleanly (including up-vector for view rotations)
             plotter.camera_position = initial_cpos
@@ -301,6 +383,9 @@ class GifferDialog(QDialog):
             # is unnecessary here and would wipe any transient viewer state.
             plotter.renderer.ResetCameraClippingRange()
             plotter.render()
+            self._set_running(False)
+            if self._cancelled:
+                self.reject()
 
     def _orbit_camera(
         self,

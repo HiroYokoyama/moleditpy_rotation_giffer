@@ -188,6 +188,7 @@ class TestGenerateGifTransparentPillowPath(unittest.TestCase):
             return _make_rgba_frame(alpha)
 
         self.plotter.screenshot.side_effect = _screenshot
+        self.plotter.renderer._render_passes._ssaa_pass = None
 
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
@@ -251,6 +252,146 @@ class TestGenerateGifTransparentPillowPath(unittest.TestCase):
         self.dialog.accept.assert_called_once()
         # Camera restore still happens even though disabling AA failed.
         self.plotter.render.assert_called()
+
+
+class FakeAntiAliasingPlotter(MagicMock):
+    """Plotter whose anti-aliasing calls act like PyVista's."""
+
+    def set_up(self, samples, ssaa, fxaa):
+        self.samples = samples
+        self.renderer._render_passes._ssaa_pass = object() if ssaa else None
+        self.fxaa = fxaa
+        self.render_window.GetMultiSamples.side_effect = lambda: self.samples
+        self.render_window.SetMultiSamples.side_effect = self._set_samples
+        self.renderer.GetUseFXAA.side_effect = lambda: self.fxaa
+        self.renderer.SetUseFXAA.side_effect = self._set_fxaa
+        self.enable_anti_aliasing.side_effect = self._enable
+        self.disable_anti_aliasing.side_effect = self._disable
+
+    def state(self):
+        ssaa = self.renderer._render_passes._ssaa_pass is not None
+        return (self.samples, ssaa, self.fxaa)
+
+    def _set_samples(self, samples):
+        self.samples = samples
+
+    def _set_fxaa(self, on):
+        self.fxaa = on
+
+    def _enable(self, _kind):
+        self.samples = 0
+        self.renderer._render_passes._ssaa_pass = object()
+
+    def _disable(self):
+        self.samples = 0
+        self.renderer._render_passes._ssaa_pass = None
+        self.fxaa = False
+
+
+class TestAntiAliasingIsRestored(unittest.TestCase):
+    """The main view must look the same after a high-quality GIF."""
+
+    def test_state_is_restored(self):
+        for before in ((8, False, False), (0, True, False), (4, False, True)):
+            with self.subTest(before=before):
+                plotter = FakeAntiAliasingPlotter()
+                plotter.set_up(*before)
+                state = giffer_mod.read_anti_aliasing(plotter)
+                plotter.enable_anti_aliasing("ssaa")
+                self.assertEqual(plotter.state()[:2], (0, True))
+                giffer_mod.restore_anti_aliasing(plotter, state)
+                self.assertEqual(plotter.state(), before)
+
+
+class TestGenerateGifRun(TestGenerateGifTransparentPillowPath):
+    """Controls, cancelling and the file name around the frame loop."""
+
+    # Do not run the inherited tests a second time.
+    test_transparent_hq_pillow_path_writes_real_gif = None
+    test_transparent_no_hq_pillow_path_writes_real_gif = None
+    test_anti_aliasing_enable_failure_is_logged_and_swallowed = None
+    test_disable_anti_aliasing_failure_is_logged_and_swallowed = None
+
+    def setUp(self):
+        super().setUp()
+        self.dialog.btn_generate = MagicMock()
+        self.dialog.transparency_check.isChecked.return_value = True
+        self.dialog.hq_check.isChecked.return_value = True
+
+    def _generate(self, path=None, on_frame=None, overwrite=True):
+        shot = self.plotter.screenshot.side_effect
+
+        def _screenshot(*args, **kwargs):
+            if on_frame is not None:
+                on_frame()
+            return shot(*args, **kwargs)
+
+        self.plotter.screenshot.side_effect = _screenshot
+        box = giffer_mod.QMessageBox
+        answer = box.StandardButton.Yes if overwrite else box.StandardButton.No
+        with patch("PySide6.QtWidgets.QFileDialog.getSaveFileName") as mock_get_save, \
+                patch("PySide6.QtWidgets.QMessageBox.question") as mock_question:
+            mock_get_save.return_value = (path or self.out_path, "")
+            mock_question.return_value = answer
+            self.dialog.generate_gif()
+        return mock_question
+
+    def test_main_view_keeps_its_anti_aliasing(self):
+        plotter = FakeAntiAliasingPlotter()
+        plotter.set_up(8, False, False)
+        plotter.camera_position = self.plotter.camera_position
+        plotter.camera = self.plotter.camera
+        plotter.screenshot.side_effect = self.plotter.screenshot.side_effect
+        self.plotter = self.context.plotter = plotter
+        self._generate()
+        self.assertEqual(plotter.state(), (8, False, False))
+
+    def test_second_run_cannot_start_inside_the_first(self):
+        states = []
+
+        def on_frame():
+            states.append(self.dialog.btn_generate.setEnabled.call_args[0][0])
+            self.dialog.generate_gif()
+
+        self._generate(on_frame=on_frame)
+        self.assertEqual(states, [False] * 3)
+        self.assertEqual(self.plotter.screenshot.call_count, 3)
+        self.dialog.btn_generate.setEnabled.assert_called_with(True)
+
+    def test_cancel_stops_the_run_without_a_file(self):
+        self._generate(on_frame=self.dialog.reject)
+        self.assertEqual(self.plotter.screenshot.call_count, 1)
+        self.assertFalse(os.path.exists(self.out_path))
+        self.dialog.accept.assert_not_called()
+        # A later run must not start as cancelled.
+        self.plotter.screenshot.side_effect = lambda **_kw: _make_rgba_frame(255)
+        self._generate()
+        self.assertTrue(os.path.exists(self.out_path))
+
+    def test_missing_extension_is_added(self):
+        self._generate(path=self.out_path[:-4]).assert_not_called()
+        self.assertGreater(os.path.getsize(self.out_path), 0)
+
+    def test_added_extension_asks_before_replacing_a_file(self):
+        with open(self.out_path, "wb") as fh:
+            fh.write(b"old")
+        self._generate(path=self.out_path[:-4], overwrite=False).assert_called_once()
+        with open(self.out_path, "rb") as fh:
+            self.assertEqual(fh.read(), b"old")
+        self.plotter.screenshot.assert_not_called()
+
+
+class TestFrameDuration(unittest.TestCase):
+    """The duration is a multiple of 10 ms and the nearest one to the speed."""
+
+    def test_duration(self):
+        expected = {1: 1000, 5: 200, 15: 70, 30: 30, 34: 30, 50: 20}
+        got = {fps: giffer_mod.frame_duration_ms(fps) for fps in expected}
+        self.assertEqual(got, expected)
+
+    def test_speed_box_stops_at_the_fastest_gif(self):
+        dialog = giffer_mod.GifferDialog(MagicMock())
+        dialog.fps_spin.setRange.assert_called_once_with(1, 50)
 
 
 class TestGenerateGifOpaque(TestGenerateGifTransparentPillowPath):
