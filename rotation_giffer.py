@@ -24,7 +24,7 @@ import numpy as np
 # Set up logging for the plugin
 logger = logging.getLogger(__name__)
 
-# Attempt to load PIL for transparent GIF generation and color quantization
+# Pillow writes the GIF files. PyVista depends on it, so it is normally there.
 try:
     from PIL import Image
     HAS_PIL = True
@@ -33,7 +33,7 @@ except ImportError:
 
 # --- Plugin Metadata ---
 PLUGIN_NAME = "Rotation Giffer"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.1"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = "Creates a rotating GIF around global or view axes by orbiting the camera."
 PLUGIN_CATEGORY = "Export"
@@ -132,7 +132,7 @@ class GifferDialog(QDialog):
             self.transparency_check.setChecked(False)
             self.hq_check.setEnabled(False)
             self.transparency_check.setToolTip(
-                "PIL (Pillow) library is required to export transparent GIFs."
+                "PIL (Pillow) library is required to export GIFs."
             )
 
         form.addRow("Options:", self.transparency_check)
@@ -159,6 +159,12 @@ class GifferDialog(QDialog):
         # Validate that a molecule is present
         if not self.context.current_molecule:
             QMessageBox.warning(self, "Warning", "No molecule loaded.")
+            return
+
+        if not HAS_PIL:
+            QMessageBox.warning(
+                self, "Warning", "The Pillow library is required to export GIFs."
+            )
             return
 
         # Retrieve axis selection first to build the suffix
@@ -232,46 +238,47 @@ class GifferDialog(QDialog):
                 except Exception as aa_err:  # pylint: disable=broad-exception-caught
                     logger.warning("Failed to enable anti-aliasing: %s", aa_err)
 
-            if use_transparency and HAS_PIL:
-                images = []
-                for i in range(frames):
-                    img_array = plotter.screenshot(transparent_background=True, return_img=True)
-                    img = Image.fromarray(img_array)
-
-                    if use_hq:
-                        alpha = img.getchannel('A')
-                        img_rgb = img.convert('RGB')
-                        img_p = img_rgb.convert('P', palette=Image.Palette.ADAPTIVE, colors=255)
-                        mask = Image.eval(alpha, lambda a: 255 if a <= 128 else 0)
-                        img_p.paste(255, mask)
-                        img_p.info['transparency'] = 255
-                        images.append(img_p)
-                    else:
-                        images.append(img)
-
-                    # Rotate the CAMERA, not the molecule
-                    self._orbit_camera(
-                        plotter, axis_idx, step, i + 1, initial_pos_coord, initial_cam_up
-                    )
-
-                images[0].save(
-                    save_path,
-                    save_all=True,
-                    append_images=images[1:],
-                    duration=frame_duration,
-                    loop=0,
-                    disposal=2
+            # Pillow writes both kinds of GIF: PyVista's open_gif() needs the
+            # optional imageio package, which MoleditPy does not install.
+            images = []
+            for i in range(frames):
+                # Always pass the choice: PyVista remembers the last one.
+                img_array = plotter.screenshot(
+                    transparent_background=use_transparency, return_img=True
                 )
-            else:
-                plotter.open_gif(save_path)
-                for i in range(frames):
-                    plotter.write_frame()
-                    self._orbit_camera(
-                        plotter, axis_idx, step, i + 1, initial_pos_coord, initial_cam_up
-                    )
+                img = Image.fromarray(img_array)
 
-                if hasattr(plotter, 'mwriter') and plotter.mwriter is not None:
-                    plotter.mwriter.close()
+                if not use_transparency:
+                    # No color is needed for transparency, so use all 256
+                    img_rgb = img.convert('RGB')
+                    images.append(
+                        img_rgb.convert('P', palette=Image.Palette.ADAPTIVE, colors=256)
+                    )
+                elif use_hq:
+                    alpha = img.getchannel('A')
+                    img_rgb = img.convert('RGB')
+                    img_p = img_rgb.convert('P', palette=Image.Palette.ADAPTIVE, colors=255)
+                    mask = Image.eval(alpha, lambda a: 255 if a <= 128 else 0)
+                    img_p.paste(255, mask)
+                    img_p.info['transparency'] = 255
+                    images.append(img_p)
+                else:
+                    images.append(img)
+
+                # Rotate the CAMERA, not the molecule
+                self._orbit_camera(
+                    plotter, axis_idx, step, i + 1, initial_pos_coord, initial_cam_up
+                )
+
+            images[0].save(
+                save_path,
+                save_all=True,
+                append_images=images[1:],
+                duration=frame_duration,
+                loop=0,
+                # Clear the previous frame only where it would show through
+                disposal=2 if use_transparency else 1
+            )
 
             self.context.show_status_message(f"GIF saved to: {save_path}", 5000)
             self.accept()

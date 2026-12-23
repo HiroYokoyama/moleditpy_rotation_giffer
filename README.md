@@ -12,7 +12,7 @@ Rotation Giffer is an export plugin designed for MoleditPy. It enables users to 
 * **Flexible Rotation Axes:** Choose to orbit around absolute Global Axes (X, Y, Z) or relative Local View Axes (Roll, Pitch/Elevation, Yaw/Azimuth).
 * **Direction Control:** Toggle inverse rotation to instantly reverse the camera's orbital path.
 * **Granular Animation Controls:** Custom inputs for Total Rotation Angle (10° to 3600°), Total Frames (for animation smoothness), and Speed (FPS).
-* **Transparency Support:** Export GIFs with cleanly masked transparent backgrounds (requires `Pillow`).
+* **Transparency Support:** Export GIFs with cleanly masked transparent backgrounds.
 * **High-Quality Rendering:** Utilizes Super Sample Anti-Aliasing (SSAA) and adaptive color quantization palettes for crisp, accurate visuals without the typical GIF color-banding artifacts.
 
 ## Requirements
@@ -20,7 +20,7 @@ This plugin relies on the host application's environment (specifically a PyVista
 * `PySide6`
 * `numpy`
 * `pyvista`
-* `Pillow` / `PIL` (Optional, but **highly recommended** for transparent backgrounds and the high-quality color pipeline).
+* `Pillow` / `PIL` (writes the GIF files; installed together with `pyvista`).
 
 ## Usage Instructions
 1. Ensure a molecule or 3D object is actively loaded in the main viewer.
