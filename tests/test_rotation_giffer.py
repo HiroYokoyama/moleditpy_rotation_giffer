@@ -9,6 +9,7 @@ Unit tests for the rotation giffer plugin.
 import importlib.util as importlib_util
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch, call
@@ -205,6 +206,9 @@ class TestGifferDialogExecution(unittest.TestCase):
         self.dialog.hq_check = MagicMock()
         self.dialog.inverse_check = MagicMock()
         self.dialog.accept = MagicMock()
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.out_path = os.path.join(tmpdir.name, "test_out.gif")
 
     def test_generate_gif_no_molecule(self):
         self.context.current_molecule = None
@@ -220,11 +224,12 @@ class TestGifferDialogExecution(unittest.TestCase):
 
         self.dialog.generate_gif()
         self.context.plotter.open_gif.assert_not_called()
+        self.context.plotter.screenshot.assert_not_called()
 
     @patch("PySide6.QtWidgets.QFileDialog.getSaveFileName")
     def test_generate_gif_standard_loop(self, mock_get_save_filename):
         self.context.current_molecule = MagicMock()
-        mock_get_save_filename.return_value = ("test_out.gif", "GIF Files (*.gif)")
+        mock_get_save_filename.return_value = (self.out_path, "GIF Files (*.gif)")
 
         # Mock MainWindow with loaded file path
         mw = MagicMock()
@@ -247,7 +252,7 @@ class TestGifferDialogExecution(unittest.TestCase):
         plotter.camera.position = (0, 0, 10)
         plotter.camera.up = (0, 1, 0)
         plotter.camera.focal_point = (0, 0, 0)
-        plotter.mwriter = MagicMock()
+        plotter.screenshot.side_effect = lambda **_kw: np.zeros((4, 4, 3), np.uint8)
 
         self.dialog.generate_gif()
 
@@ -257,9 +262,10 @@ class TestGifferDialogExecution(unittest.TestCase):
         args, _ = mock_get_save_filename.call_args
         self.assertEqual(args[2], expected_default_path)
 
-        plotter.open_gif.assert_called_once_with("test_out.gif")
-        self.assertEqual(plotter.write_frame.call_count, 10)
-        plotter.mwriter.close.assert_called_once()
+        # open_gif() needs imageio, which MoleditPy does not install.
+        plotter.open_gif.assert_not_called()
+        self.assertEqual(plotter.screenshot.call_count, 10)
+        self.assertGreater(os.path.getsize(self.out_path), 0)
         self.dialog.accept.assert_called_once()
 
     @patch("PySide6.QtWidgets.QFileDialog.getSaveFileName")
@@ -267,7 +273,7 @@ class TestGifferDialogExecution(unittest.TestCase):
         # Restoring the camera must NOT trigger a full draw_molecule_3d() rebuild
         # (context.refresh_3d_view); a plain plotter.render() is enough.
         self.context.current_molecule = MagicMock()
-        mock_get_save_filename.return_value = ("test_out.gif", "GIF Files (*.gif)")
+        mock_get_save_filename.return_value = (self.out_path, "GIF Files (*.gif)")
 
         mw = MagicMock()
         mw.init_manager.current_file_path = os.path.normpath("/path/to/my_molecule.xyz")
@@ -287,7 +293,7 @@ class TestGifferDialogExecution(unittest.TestCase):
         plotter.camera.position = (0, 0, 10)
         plotter.camera.up = (0, 1, 0)
         plotter.camera.focal_point = (0, 0, 0)
-        plotter.mwriter = MagicMock()
+        plotter.screenshot.side_effect = lambda **_kw: np.zeros((4, 4, 3), np.uint8)
 
         self.dialog.generate_gif()
 
@@ -300,7 +306,7 @@ class TestGifferDialogExecution(unittest.TestCase):
     @patch("PySide6.QtWidgets.QFileDialog.getSaveFileName")
     def test_generate_gif_inverse_rotation(self, mock_get_save_filename):
         self.context.current_molecule = MagicMock()
-        mock_get_save_filename.return_value = ("test_inverse.gif", "GIF Files (*.gif)")
+        mock_get_save_filename.return_value = (self.out_path, "GIF Files (*.gif)")
 
         # Mock MainWindow with loaded file path
         mw = MagicMock()
@@ -323,7 +329,7 @@ class TestGifferDialogExecution(unittest.TestCase):
         plotter.camera.position = (0, -10, 0)
         plotter.camera.up = (0, 0, 1)
         plotter.camera.focal_point = (0, 0, 0)
-        plotter.mwriter = MagicMock()
+        plotter.screenshot.side_effect = lambda **_kw: np.zeros((4, 4, 3), np.uint8)
 
         # Track _orbit_camera calls to see the step direction
         with patch.object(self.dialog, "_orbit_camera") as mock_orbit:

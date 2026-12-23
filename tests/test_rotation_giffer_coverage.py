@@ -253,6 +253,75 @@ class TestGenerateGifTransparentPillowPath(unittest.TestCase):
         self.plotter.render.assert_called()
 
 
+class TestGenerateGifOpaque(TestGenerateGifTransparentPillowPath):
+    """With "Transparent Background" off the GIF is written with Pillow, because PyVista's
+    open_gif() raises without the optional imageio package."""
+
+    # Do not run the inherited tests a second time.
+    test_transparent_hq_pillow_path_writes_real_gif = None
+    test_transparent_no_hq_pillow_path_writes_real_gif = None
+    test_anti_aliasing_enable_failure_is_logged_and_swallowed = None
+    test_disable_anti_aliasing_failure_is_logged_and_swallowed = None
+
+    def setUp(self):
+        super().setUp()
+        self.plotter.open_gif.side_effect = ModuleNotFoundError(
+            "Install imageio to use `open_gif`"
+        )
+        self.dialog.transparency_check.isChecked.return_value = False
+        self.colors = [(200, 0, 0), (0, 200, 0), (0, 0, 200)]
+        frames = iter(self.colors)
+
+        def _screenshot(transparent_background=None, return_img=None):
+            self.assertIs(transparent_background, False)
+            self.assertTrue(return_img)
+            img = np.full((8, 8, 3), 255, np.uint8)  # white background
+            img[2:6, 2:6] = next(frames)
+            return img
+
+        self.plotter.screenshot.side_effect = _screenshot
+
+    def _generate(self, fps, use_hq):
+        self.dialog.fps_spin.value.return_value = fps
+        self.dialog.hq_check.isChecked.return_value = use_hq
+        with patch("PySide6.QtWidgets.QFileDialog.getSaveFileName") as mock_get_save, \
+                patch("PySide6.QtWidgets.QMessageBox.critical") as mock_critical:
+            mock_get_save.return_value = (self.out_path, "GIF Files (*.gif)")
+            self.dialog.generate_gif()
+        mock_critical.assert_not_called()
+        self.dialog.accept.assert_called_once()
+
+    def _check_file(self, duration):
+        from PIL import Image  # pylint: disable=import-outside-toplevel
+        with Image.open(self.out_path) as gif:
+            self.assertEqual(gif.n_frames, 3)
+            self.assertEqual(gif.info["loop"], 0)
+            for i, color in enumerate(self.colors):
+                gif.seek(i)
+                self.assertEqual(gif.info["duration"], duration)
+                pixels = np.asarray(gif.convert("RGBA")).astype(int)
+                np.testing.assert_allclose(pixels[0, 0], (255, 255, 255, 255), atol=2)
+                np.testing.assert_allclose(pixels[4, 4], (*color, 255), atol=2)
+
+    def test_opaque_gif_is_written_without_imageio(self):
+        self._generate(fps=10, use_hq=True)
+        self._check_file(duration=100)
+
+    def test_opaque_gif_uses_the_speed_of_the_dialog(self):
+        # 5 FPS is the default; open_gif() without fps always gave 10.
+        self._generate(fps=5, use_hq=False)
+        self._check_file(duration=200)
+
+    def test_missing_pillow_is_reported_before_the_file_dialog(self):
+        with patch.object(giffer_mod, "HAS_PIL", False), \
+                patch("PySide6.QtWidgets.QFileDialog.getSaveFileName") as mock_get_save, \
+                patch("PySide6.QtWidgets.QMessageBox.warning") as mock_warning:
+            self.dialog.generate_gif()
+        mock_warning.assert_called_once()
+        self.assertIn("Pillow", mock_warning.call_args[0][2])
+        mock_get_save.assert_not_called()
+
+
 class TestGenerateGifExceptionBranch(unittest.TestCase):
     """Verify the top-level try/except reports errors via QMessageBox.critical
     (lines 279-281) without raising, and still restores camera state."""
@@ -290,9 +359,9 @@ class TestGenerateGifExceptionBranch(unittest.TestCase):
         self.plotter.camera.focal_point = (0, 0, 0)
 
     @patch("PySide6.QtWidgets.QFileDialog.getSaveFileName")
-    def test_open_gif_failure_shows_critical_and_restores_camera(self, mock_get_save):
+    def test_screenshot_failure_shows_critical_and_restores_camera(self, mock_get_save):
         mock_get_save.return_value = ("broken.gif", "GIF Files (*.gif)")
-        self.plotter.open_gif.side_effect = RuntimeError("disk full")
+        self.plotter.screenshot.side_effect = RuntimeError("no picture")
 
         with patch("PySide6.QtWidgets.QMessageBox.critical") as mock_critical:
             self.dialog.generate_gif()
