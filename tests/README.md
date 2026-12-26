@@ -24,7 +24,7 @@ python -m pytest tests/ --cov=. --cov-report=term-missing
 
 ## Test Coverage Summary
 
-The test suite covers the following areas in [test_rotation_giffer.py](file:///e:/Research/Calculation/moleditpy/DEV_MAIN/moleditpy_rotation_giffer/tests/test_rotation_giffer.py):
+The test suite covers the following areas in [test_rotation_giffer.py](test_rotation_giffer.py):
 
 | Class | Coverage / Area |
 |---|---|
